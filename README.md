@@ -10,13 +10,16 @@ freki add numeric
 ```freki
 use numeric
 
-// `given` holds the constants: the rate and the temperature of the room.
-fn cooling(_t: float, y: Array<float>, given: Array<float>) -> Array<float> {
-    [-given[0] * (y[0] - given[1])]
+struct Coffee { rate: float, room: float }
+
+// The last parameter holds the constants, in any type you like.
+fn cooling(_t: float, y: Array<float>, given: Coffee) -> Array<float> {
+    [-given.rate * (y[0] - given.room)]
 }
 
 fn main() {
-    match numeric.solve_ode(cooling, [90.0], [0.0, 5.0, 10.0], [0.3, 20.0], 1.0e-8) {
+    let coffee = Coffee { rate: 0.3, room: 20.0 }
+    match numeric.solve_ode(cooling, [90.0], [0.0, 5.0, 10.0], coffee, 1.0e-8) {
         Ok(y) => print(y[2][0].fixed(3)), // 23.485
         Err(e) => print(e),
     }
