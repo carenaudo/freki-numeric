@@ -1,0 +1,913 @@
+// Numerical methods: differential equations, roots, integrals, and curves through points.
+//
+// The functions to work on get an array `given` as their last parameter, for the constants
+// of the problem, since a function cannot take values from around it:
+//
+//     fn cooling(t: float, y: Array<float>, given: Array<float>) -> Array<float> {
+//         [-given[0] * (y[0] - given[1])]
+//     }
+//     numeric.solve_ode(cooling, [90.0], [0.0, 5.0, 10.0], [0.3, 20.0], 1.0e-8)
+//
+// What cannot be found is an `Err` that says why. But a function is known only where it was
+// asked: nothing here can see a narrow peak between those places.
+
+// What rounding changes in a float, relative to its size.
+const EPSILON: float = 2.220446049250313e-16
+
+const MOST_STEPS: int = 200_000
+
+const MOST_PIECES: int = 2000
+
+// A curve through points, from `line_through` or `curve_through`. Ask with `at`.
+pub struct Curve { x: Array<float>, y: Array<float>, slopes: Array<float> }
+
+struct Piece { from: float, to: float, value: float, size: float, error: float }
+
+// `h` and `rows` are for the next step, or for the next try of this one.
+struct StiffStep { good: bool, y: Array<float>, h: float, rows: int }
+
+// A matrix as the product of two triangles, with its rows in another order.
+struct Lu { rows: Array<Array<float>>, order: Array<int> }
+
+struct Step { y: Array<float>, slope: Array<float>, error: Array<float> }
+
+// The `x` from `from` to `to` where `f` is 0, as exact as a float can be. `f` must have
+// different signs at the two ends. With several roots between them, it finds one.
+pub fn root(
+    f: fn(float, Array<float>) -> float,
+    from: float,
+    to: float,
+    given: Array<float>,
+) -> Result<float, string> {
+    // Brent's method: straight lines and parabolas, and halves when these do not help.
+    let mut a = from
+    let mut b = to
+    let mut at_a = f(a, given)
+    let mut at_b = f(b, given)
+    if at_a == 0.0 {
+        return Ok(a)
+    }
+    if at_b == 0.0 {
+        return Ok(b)
+    }
+    if !(at_a < 0.0 && at_b > 0.0 || at_a > 0.0 && at_b < 0.0) {
+        return Err(
+            "the function needs different signs at both ends: it is {at_a} at {a} and {at_b} at {b}",
+        )
+    }
+    let mut c = a
+    let mut at_c = at_a
+    let mut step = b - a
+    let mut before = step
+    for _i in 0..2000 {
+        if at_b > 0.0 && at_c > 0.0 || at_b < 0.0 && at_c < 0.0 {
+            c = a
+            at_c = at_a
+            step = b - a
+            before = step
+        }
+        if at_c.abs() < at_b.abs() {
+            a = b
+            b = c
+            c = a
+            at_a = at_b
+            at_b = at_c
+            at_c = at_a
+        }
+        let least = 2.0 * EPSILON * b.abs()
+        let half = 0.5 * (c - b)
+        if at_b == 0.0 || half.abs() <= least || b + half == b || b + half == c {
+            return Ok(b)
+        }
+        if before.abs() >= least && at_a.abs() > at_b.abs() {
+            let s = at_b / at_a
+            let mut p = 2.0 * half * s
+            let mut q = 1.0 - s
+            if a != c {
+                let u = at_a / at_c
+                let r = at_b / at_c
+                p = s * (2.0 * half * u * (u - r) - (b - a) * (r - 1.0))
+                q = (u - 1.0) * (r - 1.0) * (s - 1.0)
+            }
+            if p > 0.0 {
+                q = -q
+            }
+            p = p.abs()
+            if q != 0.0 && 2.0 * p < min(3.0 * half * q - (least * q).abs(), (before * q).abs()) {
+                before = step
+                step = p / q
+            } else {
+                step = half
+                before = half
+            }
+        } else {
+            step = half
+            before = half
+        }
+        a = b
+        at_a = at_b
+        let next = b + if step.abs() > least { step } else if half > 0.0 { least } else { -least }
+        b = if next == b { b + half } else { next }
+        at_b = f(b, given)
+        if at_b != at_b {
+            return Err("the function has no value at {b}")
+        }
+    }
+    Err("no root found between {from} and {to}")
+}
+
+// The integral of `f` from `from` to `to`, to about ten digits. `f` may be infinite at the
+// ends, where it is never asked, but not between them: there, add two integrals.
+pub fn integral(
+    f: fn(float, Array<float>) -> float,
+    from: float,
+    to: float,
+    given: Array<float>,
+) -> Result<float, string> {
+    if from == to {
+        return Ok(0.0)
+    }
+    if (to - from) - (to - from) != 0.0 {
+        return Err("the ends must be finite, not {from} and {to}")
+    }
+    let mut pieces = [piece(f, from, to, given)]
+    while true {
+        let mut value = 0.0
+        let mut size = 0.0
+        let mut error = 0.0
+        let mut worst = 0
+        for i in 0..pieces.len() {
+            value += pieces[i].value
+            size += pieces[i].size
+            error += pieces[i].error
+            if pieces[i].error > pieces[worst].error {
+                worst = i
+            }
+        }
+        if size - size != 0.0 {
+            return Err("the function has no finite value somewhere between {from} and {to}")
+        }
+        if error <= 1.0e-10 * size {
+            return Ok(value)
+        }
+        let p = pieces[worst]
+        let middle = 0.5 * (p.from + p.to)
+        if pieces.len() >= MOST_PIECES || middle == p.from || middle == p.to {
+            return Err("no exact integral: the function changes too much near {middle}")
+        }
+        pieces[worst] = piece(f, p.from, middle, given)
+        pieces.push(piece(f, middle, p.to, given))
+    }
+    Ok(0.0)
+}
+
+// The area under measured points, with straight lines between them. `x` must grow.
+pub fn area(x: Array<float>, y: Array<float>) -> Result<float, string> {
+    check_points(x, y)?
+    let mut total = 0.0
+    for i in 1..x.len() {
+        total += (x[i] - x[i - 1]) * 0.5 * (y[i] + y[i - 1])
+    }
+    Ok(total)
+}
+
+// Solve the differential equations `y' = f(t, y, given)`. `start` is `y` at the first of the
+// `times`, which must grow or shrink. The result has the `y` for each of the times, also the
+// first. `tolerance` is the error allowed in each step, relative to the largest value that a
+// component has had: 1.0e-6 for a drawing, 1.0e-10 for more digits. The errors of many steps
+// add up, often to ten or a hundred times that. A component that starts at 0 has no size of its
+// own yet: below 1.0e-20 of the largest component, its digits are not checked.
+//
+// If a component has been large and what it does later depends on its small values, as in
+// reactions that pulse, a loose tolerance can move the pulses and give a very different result.
+// Solve again with a tolerance a hundred times smaller: digits that stay the same can be trusted.
+//
+// It is not made for stiff equations, where one part changes thousands of times faster than
+// the rest: they take very many steps, or end with an `Err`. Use `solve_stiff` for them.
+pub fn solve_ode(
+    f: fn(float, Array<float>, Array<float>) -> Array<float>,
+    start: Array<float>,
+    times: Array<float>,
+    given: Array<float>,
+    tolerance: float,
+) -> Result<Array<Array<float>>, string> {
+    if times.len() == 0 {
+        return Ok([])
+    }
+    check_times(times, tolerance)?
+    let mut out = [start]
+    let mut t = times[0]
+    let mut y = start
+    let mut slope = f(t, y, given)
+    if slope.len() != y.len() {
+        return Err("there are {y.len()} start values, but the function gives {slope.len()}")
+    }
+    let mut most: Array<float> = []
+    let mut grows: Array<bool> = []
+    for v in y {
+        most.push(v.abs())
+        grows.push(v == 0.0)
+    }
+    let mut h = first_step(y, slope, times[times.len() - 1] - t)
+    let mut steps = 0
+    for i in 1..times.len() {
+        let to = times[i]
+        while t != to {
+            steps += 1
+            if steps > MOST_STEPS {
+                return Err(
+                    "more than {MOST_STEPS} steps, now at {t}: the equations may be stiff, for `solve_stiff`",
+                )
+            }
+            let ends = (t + h * 1.0001 - to) * h >= 0.0
+            let now = if ends { to - t } else { h }
+            let next = try_step(f, t, y, slope, now, given)
+            let miss = missed(next, sizes(most, next.y, grows), tolerance)
+            // Also false if it is not a number.
+            if miss <= 1.0 {
+                t = if ends { to } else { t + now }
+                y = next.y
+                slope = next.slope
+                most = sizes(most, y, grows)
+                let grown = now *
+                    if miss < 1.0e-4 { 5.0 } else { min(5.0, 0.9 * (-0.2 * miss.ln()).exp()) }
+                // A short step up to `to` says little about the next one.
+                h = if ends && grown.abs() < h.abs() && miss < 0.5 { h } else { grown }
+            } else {
+                h = now * if miss < 1.0e10 { max(0.2, 0.9 * (-0.2 * miss.ln()).exp()) } else { 0.1 }
+                if h.abs() <= 4.0 * EPSILON * t.abs() || h.abs() < 1.0e-300 {
+                    return Err("it cannot go on at {t}: a value may become infinite there")
+                }
+            }
+        }
+        out.push(y)
+    }
+    Ok(out)
+}
+
+// Like `solve_ode`, for stiff equations: fast reactions next to slow ones, or heat and
+// diffusion on a fine grid. It asks `f` about `y.len()` more times for each step, and solves
+// linear systems of that size, so it suits up to about a hundred equations. For others,
+// `solve_ode` is faster.
+pub fn solve_stiff(
+    f: fn(float, Array<float>, Array<float>) -> Array<float>,
+    start: Array<float>,
+    times: Array<float>,
+    given: Array<float>,
+    tolerance: float,
+) -> Result<Array<Array<float>>, string> {
+    if times.len() == 0 {
+        return Ok([])
+    }
+    check_times(times, tolerance)?
+    let mut out = [start]
+    let mut t = times[0]
+    let mut y = start
+    let mut slope = f(t, y, given)
+    if slope.len() != y.len() {
+        return Err("there are {y.len()} start values, but the function gives {slope.len()}")
+    }
+    let mut most: Array<float> = []
+    let mut grows: Array<bool> = []
+    for v in y {
+        most.push(v.abs())
+        grows.push(v == 0.0)
+    }
+    let mut h = first_step(y, slope, times[times.len() - 1] - t)
+    let mut rows = 4
+    let mut steps = 0
+    for i in 1..times.len() {
+        let to = times[i]
+        while t != to {
+            let matrix = derivatives(f, t, y, slope, most, h, given)
+            let mut moved_on = false
+            while !moved_on {
+                steps += 1
+                if steps > MOST_STEPS {
+                    return Err("more than {MOST_STEPS} steps, now at {t}")
+                }
+                let ends = (t + h * 1.0001 - to) * h >= 0.0
+                let now = if ends { to - t } else { h }
+                let next = try_stiff(f, t, y, matrix, now, given, most, grows, tolerance, rows)
+                if next.good {
+                    t = if ends { to } else { t + now }
+                    y = next.y
+                    slope = f(t, y, given)
+                    most = sizes(most, y, grows)
+                    moved_on = true
+                }
+                // A short step up to `to` says little about the next one.
+                if !(next.good && ends && next.h.abs() < h.abs()) {
+                    h = next.h
+                    rows = next.rows
+                }
+                if !next.good && (h.abs() <= 4.0 * EPSILON * t.abs() || h.abs() < 1.0e-300) {
+                    return Err("it cannot go on at {t}: a value may become infinite there")
+                }
+            }
+        }
+        out.push(y)
+    }
+    Ok(out)
+}
+
+// Straight lines through points. `x` must grow.
+pub fn line_through(x: Array<float>, y: Array<float>) -> Result<Curve, string> {
+    check_points(x, y)?
+    Ok(Curve { x, y, slopes: [] })
+}
+
+// A smooth curve through points that never goes above or below its neighbors: no waves
+// between measured values. `x` must grow.
+pub fn curve_through(x: Array<float>, y: Array<float>) -> Result<Curve, string> {
+    check_points(x, y)?
+    let n = x.len()
+    let mut wide: Array<float> = []
+    let mut rise: Array<float> = []
+    for i in 1..n {
+        wide.push(x[i] - x[i - 1])
+        rise.push((y[i] - y[i - 1]) / (x[i] - x[i - 1]))
+    }
+    if n == 2 {
+        return Ok(Curve { x, y, slopes: [rise[0], rise[0]] })
+    }
+    // Fritsch and Butland.
+    let mut slopes = [end_slope(wide[0], wide[1], rise[0], rise[1])]
+    for i in 1..n - 1 {
+        let before = rise[i - 1]
+        let after = rise[i]
+        if before > 0.0 && after > 0.0 || before < 0.0 && after < 0.0 {
+            let u = 2.0 * wide[i] + wide[i - 1]
+            let v = wide[i] + 2.0 * wide[i - 1]
+            slopes.push((u + v) / (u / before + v / after))
+        } else {
+            slopes.push(0.0)
+        }
+    }
+    slopes.push(end_slope(wide[n - 2], wide[n - 3], rise[n - 2], rise[n - 3]))
+    Ok(Curve { x, y, slopes })
+}
+
+// The `y` of the curve at `x`. `None` before the first point and after the last one.
+pub fn at(curve: Curve, x: float) -> Option<float> {
+    let n = curve.x.len()
+    if !(x >= curve.x[0] && x <= curve.x[n - 1]) {
+        return None
+    }
+    let mut low = 0
+    let mut high = n - 1
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if curve.x[middle] <= x {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    let wide = curve.x[high] - curve.x[low]
+    let s = (x - curve.x[low]) / wide
+    let from = curve.y[low]
+    let to = curve.y[high]
+    if curve.slopes.len() == 0 {
+        return Some(from * (1.0 - s) + to * s)
+    }
+    let r = 1.0 - s
+    let bend = r * r * s * curve.slopes[low] - r * s * s * curve.slopes[high]
+    Some(from * r * r * (1.0 + 2.0 * s) + to * s * s * (3.0 - 2.0 * s) + wide * bend)
+}
+
+fn check_times(times: Array<float>, tolerance: float) -> Result<(), string> {
+    if !(tolerance >= 1.0e-14 && tolerance < 1.0) {
+        return Err("the tolerance is {tolerance}, not from 1e-14 to 1")
+    }
+    let last = times[times.len() - 1]
+    for i in 1..times.len() {
+        if !(
+            times[i] > times[i - 1] && last > times[0] || times[i] < times[i - 1] && last < times[0]
+        ) {
+            return Err("the times neither grow nor shrink: {times[i - 1]}, and then {times[i]}")
+        }
+    }
+    Ok(())
+}
+
+fn check_points(x: Array<float>, y: Array<float>) -> Result<(), string> {
+    if x.len() != y.len() {
+        return Err("{x.len()} numbers for x, but {y.len()} for y")
+    }
+    if x.len() < 2 {
+        return Err("it needs two points or more, not {x.len()}")
+    }
+    for i in 1..x.len() {
+        if !(x[i] > x[i - 1]) {
+            return Err("x does not grow: {x[i - 1]}, and then {x[i]}")
+        }
+    }
+    Ok(())
+}
+
+fn end_slope(h: float, next_h: float, rise: float, next_rise: float) -> float {
+    let slope = ((2.0 * h + next_h) * rise - h * next_rise) / (h + next_h)
+    if slope * rise <= 0.0 {
+        0.0
+    } else if rise * next_rise <= 0.0 && slope.abs() > 3.0 * rise.abs() {
+        3.0 * rise
+    } else {
+        slope
+    }
+}
+
+// Gauss and Kronrod with 7 and 15 points. The first number is the place, the others are
+// the weights with 15 and with 7 points.
+const POINTS: Array<Array<float>> = [
+    [0.9914553711208126, 0.022935322010529224, 0.0],
+    [0.9491079123427585, 0.06309209262997856, 0.1294849661688697],
+    [0.8648644233597691, 0.10479001032225019, 0.0],
+    [0.7415311855993944, 0.14065325971552592, 0.27970539148927664],
+    [0.5860872354676911, 0.1690047266392679, 0.0],
+    [0.4058451513773972, 0.19035057806478542, 0.3818300505051189],
+    [0.20778495500789848, 0.20443294007529889, 0.0],
+]
+
+fn piece(
+    f: fn(float, Array<float>) -> float,
+    from: float,
+    to: float,
+    given: Array<float>,
+) -> Piece {
+    let half = 0.5 * (to - from)
+    let middle = 0.5 * (from + to)
+    let center = f(middle, given)
+    let mut fine = center * 0.20948214108472782
+    let mut coarse = center * 0.4179591836734694
+    let mut size = fine.abs()
+    for p in POINTS {
+        let left = f(middle - half * p[0], given)
+        let right = f(middle + half * p[0], given)
+        fine += p[1] * (left + right)
+        coarse += p[2] * (left + right)
+        size += p[1] * (left.abs() + right.abs())
+    }
+    let rough = ((fine - coarse) * half).abs()
+    let all = size * half.abs()
+    // The difference is the error with 7 points; the one with 15 is far smaller.
+    let error = if all > 0.0 && rough < all {
+        all * min(1.0, 200.0 * rough / all * (200.0 * rough / all).sqrt())
+    } else {
+        rough
+    }
+    Piece {
+        from,
+        to,
+        value: fine * half,
+        size: all,
+        error: if all > 0.0 && error < 50.0 * EPSILON * all { 0.0 } else { error },
+    }
+}
+
+fn first_step(y: Array<float>, slope: Array<float>, all: float) -> float {
+    let mut h = all.abs() * 0.01
+    for i in 0..y.len() {
+        if y[i] != 0.0 && slope[i].abs() * h > 0.01 * y[i].abs() {
+            h = 0.01 * y[i].abs() / slope[i].abs()
+        }
+    }
+    h = max(h, all.abs() * 1.0e-12)
+    if all < 0.0 {
+        -h
+    } else {
+        h
+    }
+}
+
+// Dormand and Prince, of order 5, with an estimate of the error.
+fn try_step(
+    f: fn(float, Array<float>, Array<float>) -> Array<float>,
+    t: float,
+    y: Array<float>,
+    k1: Array<float>,
+    h: float,
+    given: Array<float>,
+) -> Step {
+    let k2 = f(t + h / 5.0, moved(y, h, [k1], [1.0 / 5.0]), given)
+    let k3 = f(t + h * 0.3, moved(y, h, [k1, k2], [3.0 / 40.0, 9.0 / 40.0]), given)
+    let k4 = f(
+        t + h * 0.8,
+        moved(y, h, [k1, k2, k3], [44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0]),
+        given,
+    )
+    let k5 = f(
+        t + h * 8.0 / 9.0,
+        moved(
+            y,
+            h,
+            [k1, k2, k3, k4],
+            [19372.0 / 6561.0, -25360.0 / 2187.0, 64448.0 / 6561.0, -212.0 / 729.0],
+        ),
+        given,
+    )
+    let k6 = f(
+        t + h,
+        moved(
+            y,
+            h,
+            [k1, k2, k3, k4, k5],
+            [9017.0 / 3168.0, -355.0 / 33.0, 46732.0 / 5247.0, 49.0 / 176.0, -5103.0 / 18656.0],
+        ),
+        given,
+    )
+    let next = moved(
+        y,
+        h,
+        [k1, k3, k4, k5, k6],
+        [35.0 / 384.0, 500.0 / 1113.0, 125.0 / 192.0, -2187.0 / 6784.0, 11.0 / 84.0],
+    )
+    let k7 = f(t + h, next, given)
+    let error = moved(
+        filled(y.len(), 0.0),
+        h,
+        [k1, k3, k4, k5, k6, k7],
+        [
+            71.0 / 57600.0,
+            -71.0 / 16695.0,
+            71.0 / 1920.0,
+            -17253.0 / 339200.0,
+            22.0 / 525.0,
+            -1.0 / 40.0,
+        ],
+    )
+    Step { y: next, slope: k7, error }
+}
+
+// How each component of `f` changes with each one of `y`: `[i][j]` is that of `i` with `j`.
+fn derivatives(
+    f: fn(float, Array<float>, Array<float>) -> Array<float>,
+    t: float,
+    y: Array<float>,
+    slope: Array<float>,
+    most: Array<float>,
+    h: float,
+    given: Array<float>,
+) -> Array<Array<float>> {
+    let n = y.len()
+    let mut out = filled(n, filled(n, 0.0))
+    // Components that are 0 or almost 0 still need a change that a float can show.
+    let mut least = 0.0
+    for size in most {
+        least = max(least, size)
+    }
+    least = if least > 0.0 { max(least * 1.0e-20, 1.0e-280) } else { 1.0 }
+    for j in 0..n {
+        let step = 1.5e-8 * max(least, max(most[j], (h * slope[j]).abs()))
+        let mut near = y
+        near[j] = y[j] + if y[j] < 0.0 { -step } else { step }
+        let change = near[j] - y[j]
+        let there = f(t, near, given)
+        for i in 0..n {
+            out[i][j] = (there[i] - slope[i]) / change
+        }
+    }
+    out
+}
+
+// Euler's implicit method with 1, 2, 3... parts of the step, and from these the limit for
+// endless parts. Each row is one order better than the one before, and their difference is
+// the error. Deuflhard's method, as in the program SEULEX.
+fn try_stiff(
+    f: fn(float, Array<float>, Array<float>) -> Array<float>,
+    t: float,
+    y: Array<float>,
+    matrix: Array<Array<float>>,
+    h: float,
+    given: Array<float>,
+    most: Array<float>,
+    grows: Array<bool>,
+    tolerance: float,
+    rows: int,
+) -> StiffStep {
+    let n = y.len()
+    let mut table: Array<Array<float>> = []
+    let mut work = 1.0
+    let mut best_h = h * 0.1
+    let mut best_rows = rows
+    let mut best_cost = 0.0
+    for j in 1..=min(rows + 1, 12) {
+        work += float(j) + 1.0
+        let part = h / float(j)
+        let mut system = matrix
+        for i in 0..n {
+            for k in 0..n {
+                system[i][k] = -part * matrix[i][k]
+            }
+            system[i][i] += 1.0
+        }
+        let lu = factor(system)
+        if lu.order.len() < n {
+            break
+        }
+        let mut now = y
+        for k in 1..=j {
+            let slope = f(t + part * float(k), now, given)
+            let change = solved(lu, slope)
+            for i in 0..n {
+                now[i] += part * change[i]
+            }
+        }
+        // `table[l]` is the last row, with `l` steps to the limit.
+        let mut row = [now]
+        for l in 0..table.len() {
+            let ratio = float(j) / float(j - l - 1) - 1.0
+            let mut better = row[l]
+            for i in 0..n {
+                better[i] += (row[l][i] - table[l][i]) / ratio
+            }
+            row.push(better)
+        }
+        table = row
+        if j == 1 {
+            continue
+        }
+        let end = row[j - 1]
+        for x in end {
+            if x - x != 0.0 {
+                return StiffStep { good: false, y, h: h * 0.1, rows }
+            }
+        }
+        let size = sizes(most, end, grows)
+        let mut miss = 0.0
+        for i in 0..n {
+            miss = max(miss, relative((end[i] - row[j - 2][i]).abs(), size[i]) / tolerance)
+        }
+        let grow = if miss > 1.0e-30 { (-(miss / 0.5).ln() / float(j)).exp() } else { 10.0 }
+        let possible = h * max(0.1, min(10.0, 0.9 * grow))
+        let cost = work / possible.abs()
+        if j >= 3 && (best_cost == 0.0 || cost < best_cost) {
+            best_cost = cost
+            best_h = possible
+            best_rows = j
+        }
+        if j >= 3 && miss <= 1.0 {
+            // If the last row was the cheapest, one more may be cheaper still.
+            if best_rows == j && j < 11 {
+                best_h = best_h * (work + float(j) + 2.0) / work
+                best_rows = j + 1
+            }
+            return StiffStep { good: true, y: end, h: best_h, rows: best_rows }
+        }
+    }
+    let shorter = if best_h.abs() < 0.7 * h.abs() { best_h } else { 0.5 * h }
+    StiffStep { good: false, y, h: shorter, rows: max(3, best_rows) }
+}
+
+// Gauss, with the largest number of each column first. `order` is empty if there is no answer.
+fn factor(a: Array<Array<float>>) -> Lu {
+    let mut rows = a
+    let n = rows.len()
+    let mut order: Array<int> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    for k in 0..n {
+        let mut best = k
+        for i in k + 1..n {
+            if rows[i][k].abs() > rows[best][k].abs() {
+                best = i
+            }
+        }
+        if !(rows[best][k].abs() > 0.0) {
+            return Lu { rows, order: [] }
+        }
+        let first = rows[best]
+        rows[best] = rows[k]
+        rows[k] = first
+        let place = order[k]
+        order[k] = order[best]
+        order[best] = place
+        for i in k + 1..n {
+            let part = rows[i][k] / first[k]
+            rows[i][k] = part
+            if part != 0.0 {
+                for j in k + 1..n {
+                    rows[i][j] -= part * first[j]
+                }
+            }
+        }
+    }
+    Lu { rows, order }
+}
+
+fn solved(lu: Lu, b: Array<float>) -> Array<float> {
+    let n = b.len()
+    let mut x: Array<float> = []
+    for i in 0..n {
+        let mut rest = b[lu.order[i]]
+        for j in 0..i {
+            rest -= lu.rows[i][j] * x[j]
+        }
+        x.push(rest)
+    }
+    for step in 0..n {
+        let i = n - 1 - step
+        let mut rest = x[i]
+        for j in i + 1..n {
+            rest -= lu.rows[i][j] * x[j]
+        }
+        x[i] = rest / lu.rows[i][i]
+    }
+    x
+}
+
+fn moved(
+    y: Array<float>,
+    h: float,
+    slopes: Array<Array<float>>,
+    weights: Array<float>,
+) -> Array<float> {
+    let mut out = y
+    for i in 0..y.len() {
+        let mut total = 0.0
+        for k in 0..weights.len() {
+            total += weights[k] * slopes[k][i]
+        }
+        out[i] = y[i] + h * total
+    }
+    out
+}
+
+// The largest value so far of each component, which its error is compared with. One that
+// starts at 0 is not asked for digits below 1.0e-20 of the largest component.
+fn sizes(most: Array<float>, y: Array<float>, grows: Array<bool>) -> Array<float> {
+    let mut out = most
+    let mut largest = 0.0
+    for i in 0..y.len() {
+        out[i] = max(most[i], y[i].abs())
+        largest = max(largest, out[i])
+    }
+    for i in 0..y.len() {
+        if grows[i] {
+            out[i] = max(out[i], largest * 1.0e-20)
+        }
+    }
+    out
+}
+
+// The largest error of a step, where 1 is what the tolerance allows.
+fn missed(step: Step, size: Array<float>, tolerance: float) -> float {
+    let mut worst = 0.0
+    for i in 0..size.len() {
+        if step.y[i] - step.y[i] != 0.0 || step.slope[i] - step.slope[i] != 0.0 {
+            return 1.0e300
+        }
+        worst = max(worst, relative(step.error[i].abs(), size[i]) / tolerance)
+    }
+    worst
+}
+
+fn relative(error: float, size: float) -> float {
+    // Not 0 if there is an error, even where all values are 0.
+    if error == 0.0 {
+        0.0
+    } else {
+        error / max(error, size)
+    }
+}
+
+fn is_near(found: Result<float, string>, expected: float) -> bool {
+    match found {
+        Ok(x) => (x - expected).abs() <= 1.0e-10 * max(1.0, expected.abs()),
+        Err(e) => panic(e),
+    }
+}
+
+fn parabola(x: float, given: Array<float>) -> float {
+    x * x - given[0]
+}
+
+fn steep(x: float, _given: Array<float>) -> float {
+    1.0 / x.sqrt()
+}
+
+fn jump(x: float, given: Array<float>) -> float {
+    if x < given[0] {
+        0.0
+    } else {
+        1.0
+    }
+}
+
+fn wave(x: float, given: Array<float>) -> float {
+    (given[0] * x).sin()
+}
+
+fn cooling(_t: float, y: Array<float>, given: Array<float>) -> Array<float> {
+    [-given[0] * (y[0] - given[1])]
+}
+
+fn swing(_t: float, y: Array<float>, _given: Array<float>) -> Array<float> {
+    [y[1], -y[0]]
+}
+
+fn explosion(_t: float, y: Array<float>, _given: Array<float>) -> Array<float> {
+    [y[0] * y[0]]
+}
+
+test "roots" {
+    assert(root(parabola, 0.0, 10.0, [2.0]) == Ok(2.0.sqrt()))
+    assert(root(parabola, 0.0, -10.0, [2.0]) == Ok(-2.0.sqrt()))
+    assert(root(parabola, 0.0, 3.0, [9.0]) == Ok(3.0))
+    assert(is_near(root(jump_down, 0.0, 1.0, [0.3]), 0.3))
+    assert(
+        root(parabola, 2.0, 3.0, [2.0]) ==
+            Err("the function needs different signs at both ends: it is 2.0 at 2.0 and 7.0 at 3.0"),
+    )
+}
+
+fn jump_down(x: float, given: Array<float>) -> float {
+    0.5 - jump(x, given)
+}
+
+test "integrals" {
+    assert(is_near(integral(parabola, 0.0, 3.0, [1.0]), 6.0))
+    assert(is_near(integral(parabola, 3.0, 0.0, [1.0]), -6.0))
+    assert(is_near(integral(wave, 0.0, 10.0, [30.0]), (1.0 - 300.0.cos()) / 30.0))
+    assert(is_near(integral(wave, -1.0, 1.0, [1.0]), 0.0))
+    assert(is_near(integral(steep, 0.0, 4.0, []), 4.0))
+    assert(is_near(integral(jump, 0.0, 1.0, [0.3]), 0.7))
+    assert(integral(steep, 1.0, 1.0, []) == Ok(0.0))
+}
+
+test "areas" {
+    assert(area([0.0, 1.0, 3.0], [0.0, 2.0, 2.0]) == Ok(5.0))
+    assert(area([0.0, 0.0], [1.0, 2.0]) == Err("x does not grow: 0.0, and then 0.0"))
+    assert(area([0.0], [1.0]) == Err("it needs two points or more, not 1"))
+}
+
+test "differential equations" {
+    match solve_ode(cooling, [90.0], [0.0, 5.0, 10.0], [0.3, 20.0], 1.0e-10) {
+        Ok(y) => {
+            assert(y.len() == 3 && y[0] == [90.0])
+            assert((y[2][0] - (20.0 + 70.0 * (-3.0).exp())).abs() < 1.0e-7)
+        }
+        Err(e) => panic(e),
+    }
+    // Back to where it came from.
+    match solve_ode(swing, [0.0, 1.0], [0.0, -10.0], [], 1.0e-12) {
+        Ok(y) => assert(
+            (y[1][0] - (-10.0).sin()).abs() < 1.0e-9 && (y[1][1] - 10.0.cos()).abs() < 1.0e-9,
+        ),
+        Err(e) => panic(e),
+    }
+}
+
+// Robertson's reactions, whose speeds differ by a factor of a thousand million.
+fn reactions(_t: float, y: Array<float>, _given: Array<float>) -> Array<float> {
+    let slow = 0.04 * y[0]
+    let back = 1.0e4 * y[1] * y[2]
+    let fast = 3.0e7 * y[1] * y[1]
+    [back - slow, slow - back - fast, fast]
+}
+
+test "stiff equations" {
+    match solve_stiff(reactions, [1.0, 0.0, 0.0], [0.0, 40.0, 1.0e11], [], 1.0e-8) {
+        Ok(y) => {
+            assert((y[1][0] - 0.7158270688).abs() < 1.0e-7)
+            assert((y[1][1] - 9.185534765e-6).abs() < 1.0e-11)
+            assert((y[2][0] - 0.2083340150e-7).abs() < 1.0e-7)
+            assert((y[2][0] + y[2][1] + y[2][2] - 1.0).abs() < 1.0e-9)
+        }
+        Err(e) => panic(e),
+    }
+    match solve_stiff(cooling, [90.0], [0.0, 10.0], [0.3, 20.0], 1.0e-10) {
+        Ok(y) => assert((y[1][0] - (20.0 + 70.0 * (-3.0).exp())).abs() < 1.0e-7),
+        Err(e) => panic(e),
+    }
+    match solve_stiff(explosion, [1.0], [0.0, 2.0], [], 1.0e-8) {
+        Ok(y) => panic("{y}"),
+        Err(e) => assert(e.contains("may become infinite")),
+    }
+}
+
+test "equations without an answer" {
+    match solve_ode(explosion, [1.0], [0.0, 2.0], [], 1.0e-8) {
+        Ok(y) => panic("{y}"),
+        Err(e) => assert(e.contains("may become infinite")),
+    }
+    assert(solve_ode(swing, [1.0], [0.0, 0.0], [], 1.0e-8).or([]) == [])
+}
+
+test "lines and curves" {
+    let x = [0.0, 1.0, 2.0, 4.0]
+    let y = [0.0, 0.0, 1.0, 1.0]
+    match line_through(x, y) {
+        Ok(c) => assert(at(c, 1.5) == Some(0.5) && at(c, 4.0) == Some(1.0) && at(c, 4.1) == None),
+        Err(e) => panic(e),
+    }
+    match curve_through(x, y) {
+        Ok(c) => {
+            assert(at(c, 0.5) == Some(0.0) && at(c, 1.5) == Some(0.5) && at(c, 3.0) == Some(1.0))
+            assert(at(c, -0.1) == None && at(c, 2.0) == Some(1.0))
+        }
+        Err(e) => panic(e),
+    }
+    assert(line_through([0.0, 1.0], [0.0]) == Err("2 numbers for x, but 1 for y"))
+}
