@@ -1,7 +1,7 @@
 # numeric
 
-Numerical methods for [Freki](https://github.com/carenaudo/freki-index): differential equations, roots, integrals, and curves
-through points. It needs no effects.
+Numerical methods for [Freki](https://github.com/carenaudo/freki-index): differential equations, roots, systems of equations,
+lowest points, integrals, and curves through points or fitted to them. It needs no effects.
 
 ```
 freki add numeric
@@ -23,7 +23,10 @@ fn main() {
 }
 ```
 
-For stiff equations, such as fast reactions next to slow ones, there is `numeric.solve_stiff`.
+- `solve_stiff` is for stiff equations, such as fast reactions next to slow ones.
+- `solve_until` stops when something happens, such as a drop reaching the ground.
+- `fit` finds the constants of a formula from measurements, with their standard errors.
+
 `freki doc numeric` lists everything.
 
 MIT license.
