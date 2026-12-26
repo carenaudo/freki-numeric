@@ -10,16 +10,10 @@ freki add numeric
 ```freki
 use numeric
 
-struct Coffee { rate: float, room: float }
-
-// The last parameter holds the constants, in any type you like.
-fn cooling(_t: float, y: Array<float>, given: Coffee) -> Array<float> {
-    [-given.rate * (y[0] - given.room)]
-}
-
 fn main() {
-    let coffee = Coffee { rate: 0.3, room: 20.0 }
-    match numeric.solve_ode(cooling, [90.0], [0.0, 5.0, 10.0], coffee, 1.0e-8) {
+    let rate = 0.3
+    let room = 20.0
+    match numeric.solve_ode(|_t, y| [-rate * (y[0] - room)], [90.0], [0.0, 5.0, 10.0], 1.0e-8) {
         Ok(y) => print(y[2][0].fixed(3)), // 23.485
         Err(e) => print(e),
     }
@@ -29,6 +23,10 @@ fn main() {
 - `solve_stiff` is for stiff equations, such as fast reactions next to slow ones.
 - `solve_until` stops when something happens, such as a drop reaching the ground.
 - `fit` finds the constants of a formula from measurements, with their standard errors.
+- Numbers may have units: `integral` of a force in `N` over a way in `m` is a `float<N*m>`.
+
+Before 0.4.0, these functions took the constants as a parameter `given`. Now write the function in place, where it can
+use them: `numeric.root(f, 0.0, 1.0, given)` becomes `numeric.root(|x| f(x, given), 0.0, 1.0)`.
 
 `freki doc numeric` lists everything.
 
